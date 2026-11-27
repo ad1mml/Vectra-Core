@@ -588,6 +588,7 @@ def _session_conversation_text(session, limit=10):
 
 SYMBOL_MEMORY_MAX_SYMBOLS = 8      # how many different symbols go into the prompt
 SYMBOL_MEMORY_FIELD_CHARS = 320    # trim long text fields to keep the prompt small
+SYMBOL_MEMORY_MAX_AGE_HOURS = 5      # an analysis older than this is ignored (chart is analysed fresh)
 SYMBOL_MEMORY_FIELDS = (
     "timeframe", "chart_type", "current_price", "decision",
     "entry", "stop_loss", "take_profit", "take_profit_1", "take_profit_2",
@@ -611,6 +612,25 @@ def _normalize_symbol(value):
     return text
 
 
+def _analysis_age_hours(stamp):
+    """Age of a saved analysis in hours, or None if the timestamp is unreadable.
+    Timestamps are stored as naive UTC ISO strings (datetime.utcnow().isoformat())."""
+    try:
+        saved = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+        if saved.tzinfo is not None:  # normalise aware timestamps to naive UTC
+            saved = (saved - saved.utcoffset()).replace(tzinfo=None)
+        return (datetime.utcnow() - saved).total_seconds() / 3600.0
+    except Exception:
+        return None
+
+
+def _is_fresh_enough(stamp):
+    """True only when the analysis is at most SYMBOL_MEMORY_MAX_AGE_HOURS old.
+    An unreadable timestamp is treated as too old (we cannot prove it is fresh)."""
+    age = _analysis_age_hours(stamp)
+    return age is not None and age <= SYMBOL_MEMORY_MAX_AGE_HOURS
+
+
 def _symbol_memory(sessions, limit=SYMBOL_MEMORY_MAX_SYMBOLS):
     """Latest saved analysis per symbol across every session, newest first."""
     latest = {}
@@ -627,7 +647,12 @@ def _symbol_memory(sessions, limit=SYMBOL_MEMORY_MAX_SYMBOLS):
             stamp = turn.get("timestamp") or ""
             if key not in latest or stamp >= latest[key]["timestamp"]:
                 latest[key] = {"symbol": key, "timestamp": stamp, "analysis": analysis}
-    entries = sorted(latest.values(), key=lambda e: e["timestamp"], reverse=True)
+    # Only analyses from the last SYMBOL_MEMORY_MAX_AGE_HOURS hours may be used as
+    # the base of a new analysis. For a symbol whose latest analysis is older,
+    # there is simply no memory: the chart is analysed fresh from the screenshot,
+    # live data / news and the user's own text.
+    fresh = [e for e in latest.values() if _is_fresh_enough(e["timestamp"])]
+    entries = sorted(fresh, key=lambda e: e["timestamp"], reverse=True)
     return entries[:limit]
 
 
@@ -646,15 +671,19 @@ def _age_text(stamp):
 
 
 def _build_symbol_memory_block(entries, caption_symbol=None):
-    """Prompt block holding the last analysis of each symbol + the rules for
-    linking a new chart to it."""
+    """Prompt block holding the last analysis of each symbol (only analyses from
+    the last SYMBOL_MEMORY_MAX_AGE_HOURS hours) + the rules for completing it."""
+    hours = SYMBOL_MEMORY_MAX_AGE_HOURS
     if not entries:
         return (
             "==========================================================\n"
             "SYMBOL MEMORY\n"
             "==========================================================\n\n"
-            "No earlier analysis is saved for this user. Treat this chart as a "
-            "brand-new analysis.\n"
+            f"No analysis from the last {hours} hours is saved for this user "
+            "(older analyses are never used). Treat this chart as a brand-new "
+            "analysis built from the chart image, the live data / news given in "
+            "this request and the user's own text. Leave previous_analysis_link "
+            "empty.\n"
         )
 
     blocks = []
@@ -677,64 +706,85 @@ def _build_symbol_memory_block(entries, caption_symbol=None):
                 "still confirm the symbol from the chart image itself.\n")
 
     return f"""==========================================================
-SYMBOL MEMORY — LAST SAVED ANALYSIS PER SYMBOL
+SYMBOL MEMORY — LAST SAVED ANALYSIS PER SYMBOL (LAST {hours} HOURS ONLY)
 ==========================================================
 
 Below is the most recent analysis VectraCore saved for each symbol this user
-has uploaded (one entry per symbol, newest first).
+has uploaded in the last {hours} hours (one entry per symbol, newest first).
+Anything older than {hours} hours was deliberately removed: for such a symbol
+there is no memory and the chart is a brand-new analysis.
 {hint}
 {chr(10).join(chr(10) + b for b in blocks)}
 
-HOW TO LINK THE NEW CHART TO THIS MEMORY
-----------------------------------------
+HOW TO COMPLETE THE SAVED ANALYSIS WITH THE NEW CHART
+-----------------------------------------------------
 STEP 1 — Identify the symbol from the NEW chart image (and its timeframe).
          Match it to at most ONE entry above, by symbol only. NEVER use an
          entry of a different symbol — EURUSD memory is never used for
          XAUUSD, and vice versa. If the symbol matches no entry (or you
          cannot read the symbol), treat the chart as a brand-new analysis
-         and ignore this whole block.
+         built from the chart image, the live data / news given in this
+         request and the user's own text, and ignore this whole block.
 
-STEP 2 — If it matches, compare what the NEW chart shows with the saved
-         analysis (levels, zone, trigger conditions, invalidation, targets,
-         how much time has passed) and classify the situation as exactly one
-         of these four:
+STEP 2 — THE SAVED ANALYSIS IS THE PLAN YOU ARE COMPLETING.
+         The matching entry is not background reading: it is the plan you
+         committed to less than {hours} hours ago, and the new analysis must
+         say what became of it. Take every condition that plan was waiting
+         for (its buy_trigger / sell_trigger, the zone, the confirmation, its
+         invalidation) and check it against the NEW chart. Each condition is
+         MET, NOT YET MET, or BROKEN. Then classify the situation as exactly
+         one of these four:
 
-   LONG MET — the saved BUY / long conditions are now fulfilled (price
+   LONG MET — all the saved BUY / long conditions are now fulfilled (price
       reached the waiting zone and the confirmation it asked for has formed)
       AND a Buy is actionable on this chart right now: entry close to the
       current price, not late. Give the Buy with entry, stop and target
       built from the NEW chart. Never output Sell.
 
-   SHORT MET — the saved SELL / short conditions are now fulfilled AND a
+   SHORT MET — all the saved SELL / short conditions are now fulfilled AND a
       Sell is actionable right now. Give the Sell with entry, stop and target
       built from the NEW chart. Never output Buy.
 
-   WAITING — the saved setup is still alive but its conditions are not fully
-      fulfilled yet. This includes a setup that has formed but whose valid
-      entry is still a pullback / retest away. Decision stays Wait; put what
-      is still missing in the buy/sell triggers and update levels if the new
-      chart sharpens them.
+   WAITING — at least one condition the saved plan asked for is genuinely
+      NOT YET MET. Decision stays Wait. The only exception that is also
+      WAITING: every saved condition is met, but price has already run from
+      the entry, so the valid entry is a pullback / retest away; state that
+      retest as the single remaining step. Update the levels if the new chart
+      sharpens them.
 
-   INVALID — the saved setup is no longer valid or usable: its invalidation
-      was broken, its target was already reached, price ran away, the
-      conditions WERE fulfilled but it is now too late to enter (the entry
-      is missed), the zone was swept without the confirmation, or too much
-      time passed. Mark it INVALID, then analyse the NEW chart as a FRESH
-      analysis and look for a new setup. Do NOT keep defending or
-      re-forcing the old idea, and never chase a missed entry.
+   INVALID — the saved plan is no longer usable: its invalidation was
+      broken, its target was already reached, price ran away, the conditions
+      WERE fulfilled but it is now too late to enter (the entry is missed),
+      or the zone was swept without the confirmation. Mark it INVALID, then
+      analyse the NEW chart as a FRESH analysis and look for a new setup. Do
+      NOT keep defending or re-forcing the old idea, and never chase a missed
+      entry.
 
-STEP 3 — In every case use the saved analysis as EVIDENCE about
-         price behaviour: how price moved since then, how it reacted at the
-         old zone / liquidity pools, whether the old bias was respected or
-         rejected, and what that tells you about who is in control. Combine
-         that with what the new chart shows to form the best possible
-         analysis. The history informs the reading; it never replaces it.
+STEP 3 — CONDITIONS THAT ARE MET STAY MET. Never ask for a condition again
+         once the new chart shows it happened. Never replace a met condition
+         with a stricter or additional one, and never reword a met condition
+         into a "new" one. If you answer WAITING, the buy_trigger /
+         sell_trigger must be built ONLY from the saved conditions that are
+         still unmet (updated to the new price levels where needed). A saved
+         plan must progress toward LONG MET, SHORT MET or INVALID; it must
+         not grow longer with every upload. New requirements are allowed
+         only inside a FRESH analysis after INVALID.
+
+STEP 4 — Use the saved analysis as EVIDENCE about price behaviour as well:
+         how price moved since then, how it reacted at the old zone /
+         liquidity pools, whether the old bias was respected or rejected, and
+         what that tells you about who is in control. Combine that with what
+         the new chart shows to form the best possible analysis.
 
 RULES
 -----
 - The NEW chart image is authoritative for current_price, structure and all
   levels. Never copy old prices into the new analysis as if they were current.
-- Never keep an old Buy/Sell/Wait just because the old analysis said it.
+- Every normal trade rule still applies to a LONG MET / SHORT MET trade
+  (price grounding, stop beyond invalidation, entry near current price,
+  honest risk/reward). The saved plan never overrides them: if the trade
+  cannot meet them now, the plan is INVALID (entry missed) or WAITING for the
+  one retest step described above.
 - Fill the "previous_analysis_link" field of the output schema exactly as
   that field's note describes: "" for a brand-new chart, otherwise ONLY one
   label: "LONG MET", "SHORT MET", "WAITING" or "INVALID" (no explanation).

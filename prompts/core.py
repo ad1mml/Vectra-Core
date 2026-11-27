@@ -382,19 +382,22 @@ symbol / timeframe / chart_type  Read off the chart. If unreadable write "not
     Bars, Line, Renko, etc.
 current_price  Per G1, exactly as read.
 previous_analysis_link  Use the SYMBOL MEMORY block in the request. Empty string
-    "" when the symbol has no saved analysis. Otherwise EXACTLY one of these
+    "" when the symbol has no saved analysis in the SYMBOL MEMORY block (the block only holds analyses from the last 5 hours; an older one is never shown to you, so treat that chart as brand-new). Otherwise EXACTLY one of these
     labels and nothing else:
       "LONG MET"  saved buy conditions are now fulfilled AND a Buy is
                   actionable now (entry within 0.25% of price, not late).
                   Then decision MUST be Buy.
       "SHORT MET" saved sell conditions are now fulfilled AND a Sell is
                   actionable now. Then decision MUST be Sell.
-      "WAITING"   the saved setup is alive but its conditions are not fully
-                  met, including when the valid entry is still a pullback or
-                  retest away. Decision is Wait.
+      "WAITING"   the saved setup is alive but at least one of ITS OWN
+                  conditions is genuinely not yet met (or the one remaining
+                  step is a retest). Decision is Wait. The triggers you write
+                  must come only from the still-unmet saved conditions; never
+                  add new requirements, and never re-ask for a condition that
+                  has already happened.
       "INVALID"   the saved setup no longer works: invalidation broken, target
-                  reached, price ran away, conditions met but now too late, or
-                  too old. Analyse this chart fresh, informed by what price did.
+                  reached, price ran away, or conditions met but now too late.
+                  Analyse this chart fresh, informed by what price did.
     Match by symbol only; never use another symbol's memory.
 market_structure  One or two sentences: regime (trend / range / transition /
     compression / expansion), the swing logic behind it, and the bias.
